@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="color-scheme" content="light dark">
+  <title>Stuga i tvåpunktsperspektiv</title>
+  <style>
+    :root { color-scheme: light dark; }
+    *{box-sizing:border-box}
+    html,body{height:100%;margin:0}
+    body{
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+      display:grid; grid-template-columns:320px 1fr; min-height:100vh;
+      background:var(--bg,#fff); color:var(--fg,#0c0c0c);
+    }
+    aside{padding:16px;border-right:1px solid #d0d0d0}
+    main{position:relative; min-height:60vh}
+    canvas#c{display:block; width:100%; height:100%; background:#fff;} /* vit fallback */
+
+    h1{margin:0 0 8px}
+    .row{display:flex; gap:8px; align-items:center; flex-wrap:wrap}
+    label{display:block; margin:10px 0 4px; font-weight:600}
+    input[type="range"], select, button{
+      padding:6px 10px; border:1px solid #bdbdbd; border-radius:8px; background:transparent; color:inherit;
+    }
+    button{cursor:pointer}
+    .legend{font-size:12px; color:#666; margin-top:8px}
+    .divider{height:1px;background:#e6e6e6;margin:12px 0}
+    .chipbar{display:flex; gap:6px; flex-wrap:wrap}
+    .chip{padding:4px 8px; border:1px solid #bbb; border-radius:999px; cursor:pointer; user-select:none}
+    .chip.active{background:#0077ff22; border-color:#0077ff; color:#003a99}
+
+    /* High contrast theme */
+    .hc{--bg:#111; --fg:#f2f2f2}
+    @media (max-width:900px){
+      body{grid-template-columns:1fr}
+      aside{border-right:none; border-bottom:1px solid #d0d0d0}
+      main{height:70vh}
+    }
+  </style>
+</head>
+<body>
+  <aside>
+    <h1>Stuga i perspektiv</h1>
+    <p style="margin-top:0;color:#555">
+      Dra flyktpunkter (VP1/VP2) och horisontlinje (HL). Formera stugan via handtag: bredd, djup, höjd & tak.
+    </p>
+
+    <div role="region" aria-label="Verktyg">
+      <label for="grid">Rutnät</label>
+      <select id="grid">
+        <option value="tiles" selected>Plattor</option>
+        <option value="rays">Strålar</option>
+        <option value="none">Inget</option>
+      </select>
+
+      <label for="density">Rutnätsdensitet</label>
+      <div class="row">
+        <input id="density" type="range" min="6" max="36" value="14">
+        <span id="densityVal">14</span>
+      </div>
+
+      <label for="thick">Linjebredd</label>
+      <div class="row">
+        <input id="thick" type="range" min="0.5" max="3" step="0.5" value="1">
+        <span id="thickVal">1</span>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="row">
+        <button id="reset">Återställ</button>
+        <button id="export">Exportera PNG</button>
+        <button id="contrast">Hög kontrast</button>
+      </div>
+
+      <p class="legend">
+        • Dra cirklarna: <b>bas</b> (hörn), <b>bredd</b>, <b>djup</b>, <b>höjd</b>, <b>tak</b>.<br/>
+        • Dra <b>HL</b> (röd linje) upp/ner. Flytta <b>VP1/VP2</b> horisontellt.<br/>
+        • Håll <b>Shift</b> för finjustering. <b>+</b>/<b>−</b> ändrar densitet.
+      </p>
+    </div>
+  </aside>
+
+  <main>
+    <canvas id="c" aria-label="Rityta"></canvas>
+  </main>
+
+  <script>
+  // ===== Canvas & DPR =====
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', {alpha:false});
+
+  function resize(){
+    const rect = canvas.getBoundingClientRect();
+    const dpr = devicePixelRatio || 1;
+    const cssW = Math.max(800, Math.floor(rect.width));
+    const cssH = Math.max(600, Math.floor(window.innerHeight*0.9));
+    canvas.width = Math.floor(cssW*dpr);
+    canvas.height = Math.floor(cssH*dpr);
+    canvas.style.width = cssW+'px';
+    canvas.style.height = cssH+'px';
+    ctx.setTransform(1,0,0,1,0,0);
+    ctx.scale(dpr, dpr);
+    draw();
+  }
+  addEventListener('resize', resize);
+
+  // ===== State =====
+  const S = {
+    bg: '#ffffff', fg: '#0c0c0c', accent: '#0a66ff', highContrast:false,
+    thickness: 1, density: 14, grid: 'tiles',
+    horizon: 0.45, // 0..1
+    vp1x: 0.18, vp2x: 0.82, // andelar av bredden (på HL)
+    // Stugparametrar (normerade; tolkas som fraktion av avstånd till VP)
+    base: {x:0.48, y:0.68}, // hörn på marken
+    tWidth: 0.18, tDepth: 0.22, // längder längs strålar mot VP1/VP2
+    h: 170, hRoof: 70, // pixlar (vertikalt)
+    dragging:null, // vilken kontroll som dras
+  };
+
+  function theme(){
+    document.body.classList.toggle('hc', S.highContrast);
+    S.bg = S.highContrast ? '#111' : '#fff';
+    S.fg = S.highContrast ? '#f2f2f2' : '#0c0c0c';
+    S.accent = S.highContrast ? '#76b7ff' : '#0a66ff';
+    draw();
+  }
+
+  // ===== UI hook-up =====
+  const gridSel = document.getElementById('grid');
+  const dens = document.getElementById('density');
+  const densVal = document.getElementById('densityVal');
+  const thick = document.getElementById('thick');
+  const thickVal = document.getElementById('thickVal');
+
+  gridSel.onchange = ()=>{ S.grid = gridSel.value; draw(); };
+  dens.oninput = ()=>{ S.density = +dens.value; densVal.textContent = dens.value; draw(); };
+  thick.oninput = ()=>{ S.thickness = +thick.value; thickVal.textContent = thick.value; draw(); };
+  document.getElementById('reset').onclick = ()=>{
+    S.horizon=0.45; S.vp1x=0.18; S.vp2x=0.82;
+    S.base={x:0.48,y:0.68}; S.tWidth=0.18; S.tDepth=0.22; S.h=170; S.hRoof=70;
+    gridSel.value='tiles'; S.grid='tiles'; S.density=14; dens.value=14; densVal.textContent=14;
+    S.thickness=1; thick.value=1; thickVal.textContent=1;
+    draw();
+  };
+  document.getElementById('export').onclick = ()=>{
+    const link = document.createElement('a');
+    const ts = new Date().toISOString().slice(0,19).replace(/[:T]/g,'-');
+    link.download = `stuga_${ts}.png`;
+    link.href = canvas.toDataURL('image/png');
+    link.click();
+  };
+  document.getElementById('contrast').onclick = ()=>{ S.highContrast=!S.highContrast; theme(); };
+
+  // ===== Geometrihjälp =====
+  function W(){ return parseFloat(canvas.style.width)||canvas.width; }
+  function H(){ return parseFloat(canvas.style.height)||canvas.height; }
+  function VP1(){ return {x: S.vp1x*W(), y: S.horizon*H()}; }
+  function VP2(){ return {x: S.vp2x*W(), y: S.horizon*H()}; }
+  function pScreen(p){ return {x:p.x*W(), y:p.y*H()}; }
+
+  function line(p1,p2){ return {x1:p1.x,y1:p1.y,x2:p2.x,y2:p2.y}; }
+  function intersect(l1,l2){
+    const {x1,y1,x2,y2} = l1, {x1:x3,y1:y3,x2:x4,y2:y4} = l2;
+    const den = (x1-x2)*(y3-y4)-(y1-y2)*(x3-x4);
+    if(Math.abs(den)<1e-6) return null;
+    const ix = ((x1*y2 - y1*x2)*(x3-x4) - (x1-x2)*(x3*y4 - y3*x4))/den;
+    const iy = ((x1*y2 - y1*x2)*(y3-y4) - (y1-y2)*(x3*y4 - y3*x4))/den;
+    return {x:ix,y:iy};
+  }
+  // Punkt längs strålen P->VP med fraktionsfaktor t (0..1 ger närliggande del)
+  function ray(P, VP, t){ return { x: P.x + (VP.x-P.x)*t, y: P.y + (VP.y-P.y)*t }; }
+  function vUp(P, dy){ return {x:P.x, y:P.y - dy}; }
+
+  // ===== Stugans hörn utifrån parametrar =====
+  function houseCorners(){
+    const vp1 = VP1(), vp2 = VP2();
+    const B = pScreen(S.base); // bas-hörn
+
+    // Basens två kanter från B
+    const B2 = ray(B, vp1, S.tWidth);
+    const B4 = ray(B, vp2, S.tDepth);
+
+    // Fjärde bas-hörnet som skärning mellan strålar:
+    // linje från B2 mot vp2 och från B4 mot vp1
+    const B3 = intersect(line(B2, vp2), line(B4, vp1)) || {x:(B2.x+B4.x)/2, y:(B2.y+B4.y)/2};
+
+    // Toppunkter (vertikalt uppåt)
+    const T1 = vUp(B, S.h), T2 = vUp(B2, S.h), T3 = vUp(B3, S.h), T4 = vUp(B4, S.h);
+
+    // Gavel/rygg (tak):
+    const midFront = { x:(T1.x+T4.x)/2, y:(T1.y+T4.y)/2 };
+    const midBack  = { x:(T2.x+T3.x)/2, y:(T2.y+T3.y)/2 };
+    const Pfront = vUp(midFront, S.hRoof);
+    const Pback  = vUp(midBack,  S.hRoof);
+
+    return { B,B2,B3,B4, T1,T2,T3,T4, Pfront,Pback, vp1,vp2 };
+  }
+
+  // ===== Ritfunktioner =====
+  function drawGridTiles(vp1,vp2,d){
+    // En rektangel i mitten som delas upp och projiceras mot VPs
+    const w=W(), h=H();
+    const cx=w/2, cy=h*0.75; // golv lite lägre
+    const halfW=w*0.45, halfH=h*0.18;
+    const left=cx-halfW, right=cx+halfW, top=cy-halfH, bottom=cy+halfH;
+
+    ctx.strokeStyle = '#8888'; ctx.lineWidth=S.thickness;
+
+    // "vertikala" linjer (mot vp2)
+    for(let i=0;i<=d;i++){
+      const t = i/d;
+      const topPt = {x: left+(right-left)*t, y: top};
+      const botPt = {x: left+(right-left)*t, y: bottom};
+      const topI = intersect(line(topPt,vp2), line({x:left,y:top},{x:left,y:bottom})) || topPt;
+      const botI = intersect(line(botPt,vp2), line({x:right,y:top},{x:right,y:bottom})) || botPt;
+      ctx.beginPath(); ctx.moveTo(topI.x, topI.y); ctx.lineTo(botI.x, botI.y); ctx.stroke();
+    }
+    // "horisontella" linjer (mot vp1)
+    for(let j=0;j<=d;j++){
+      const t = j/d;
+      const lPt = {x:left,y:top+(bottom-top)*t};
+      const rPt = {x:right,y:top+(bottom-top)*t};
+      const leftI  = intersect(line(lPt,vp1), line({x:left,y:top},{x:right,y:top})) || lPt;
+      const rightI = intersect(line(rPt,vp1), line({x:left,y:bottom},{x:right,y:bottom})) || rPt;
+      ctx.beginPath(); ctx.moveTo(leftI.x, leftI.y); ctx.lineTo(rightI.x, rightI.y); ctx.stroke();
+    }
+  }
+  function drawRays(vp,count){
+    const far=5000;
+    ctx.strokeStyle='#8888'; ctx.lineWidth=S.thickness;
+    for(let i=0;i<count;i++){
+      const a = (i/(count-1))*Math.PI*2;
+      const p2 = {x: vp.x + Math.cos(a)*far, y: vp.y + Math.sin(a)*far};
+      ctx.beginPath(); ctx.moveTo(vp.x,vp.y); ctx.lineTo(p2.x,p2.y); ctx.stroke();
+    }
+  }
+
+  function label(p, txt){
+    ctx.fillStyle = S.fg; ctx.font='bold 12px system-ui, sans-serif';
+    ctx.fillText(txt, p.x+6, p.y-8);
+  }
+  function dot(p, col=S.accent, r=6){
+    ctx.fillStyle=col; ctx.strokeStyle='#0037ad'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, Math.PI*2); ctx.fill(); ctx.stroke();
+  }
+
+  function drawHouse(){
+    const {B,B2,B3,B4,T1,T2,T3,T4,Pfront,Pback,vp1,vp2} = houseCorners();
+
+    // --- golv-rutnät ---
+    if(S.grid!=='none'){
+      if(S.grid==='tiles') drawGridTiles(vp1,vp2,S.density);
+      else { drawRays(vp1,Math.max(8,S.density)); drawRays(vp2,Math.max(8,S.density)); }
+    }
+
+    // --- horisontlinje ---
+    const hy = S.horizon*H();
+    ctx.strokeStyle='#c44'; ctx.lineWidth=Math.max(1.5,S.thickness); ctx.setLineDash([8,6]);
+    ctx.beginPath(); ctx.moveTo(0,hy); ctx.lineTo(W(),hy); ctx.stroke(); ctx.setLineDash([]);
+    label({x:12,y:hy},'HL');
+
+    // --- målarordning (baksidor först) ---
+    // Vägg mot VP1 (högersida): B-B2-T2-T1
+    // Vägg mot VP2 (vänstersida): B-B4-T4-T1
+    // Tak: två flak (Pfront-T1-T2-Pback) och (Pfront-T4-T3-Pback)
+    // Vi fyller enkelt och ritar konturer.
+
+    // Skugga/fyll
+    const wall1 = [B,B2,T2,T1]; // mot VP1
+    const wall2 = [B,B4,T4,T1]; // mot VP2
+    const roofA = [Pfront,T1,T2,Pback]; // mot VP1
+    const roofB = [Pfront,T4,T3,Pback]; // mot VP2
+
+    function poly(arr, fill, stroke, lw=S.thickness){
+      ctx.beginPath(); ctx.moveTo(arr[0].x,arr[0].y);
+      for(let i=1;i<arr.length;i++) ctx.lineTo(arr[i].x,arr[i].y);
+      ctx.closePath();
+      if(fill){ ctx.fillStyle=fill; ctx.fill(); }
+      if(stroke){ ctx.lineWidth=lw; ctx.strokeStyle=stroke; ctx.stroke(); }
+    }
+
+    // Väggar
+    poly(wall2, '#e9cbb3', '#593b2a'); // vänster vägg (lite ljusare)
+    poly(wall1, '#ddb79d', '#593b2a'); // höger vägg
+
+    // Tak
+    poly(roofB, '#c3563f', '#4a1e16'); // vänster takfall
+    poly(roofA, '#b24a35', '#4a1e16');
+
+    // Dörr på vänster vägg (mot VP2): bygg i perspektiv
+    // Basen längs B->B2 (VP1-riktning), höjd vertikalt.
+    const doorW = 0.06, doorH = 0.55; // fraktioner av väggens bredd & höjd
+    const doorOffset = 0.06; // från hörnet B längs VP1
+    const dBL = ray(B, vp1, doorOffset);            // door bottom-left
+    const dBR = ray(B, vp1, doorOffset+doorW);      // door bottom-right
+    const doorHpx = (T1.y - vUp(T1, S.h).y) + S.h*doorH; // approx men vi använder direkt pixelhöjd:
+    const dTL = vUp(dBL, S.h*doorH);                // top-left
+    const dTR = vUp(dBR, S.h*doorH);                // top-right
+    poly([dBL,dBR,dTR,dTL], '#6f4f3c', '#3d2a1f');
+    // Handtag
+    ctx.fillStyle='#d9d19a'; ctx.beginPath(); ctx.arc((dBR.x*0.7+dBL.x*0.3), (dBR.y*0.7+dBL.y*0.3)-S.h*0.25, 3, 0, Math.PI*2); ctx.fill();
+
+    // Fönster på höger vägg (mot VP1): bas längs B->B4 (VP2-riktning)
+    const winOff = 0.08, winW=0.10, winH=0.28;
+    const wBL = ray(B, vp2, winOff), wBR = ray(B, vp2, winOff+winW);
+    const wTL = vUp(wBL, S.h*winH), wTR = vUp(wBR, S.h*winH);
+    poly([wBL,wBR,wTR,wTL], '#a7c7e7', '#23405f');
+    // spröjs
+    ctx.strokeStyle='#23405f'; ctx.lineWidth=1.2;
+    ctx.beginPath(); ctx.moveTo((wBL.x+wBR.x)/2, (wBL.y+wBR.y)/2); ctx.lineTo((wTL.x+wTR.x)/2, (wTL.y+wTR.y)/2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo((wBL.x+wTL.x)/2, (wBL.y+wTL.y)/2); ctx.lineTo((wBR.x+wTR.x)/2, (wBR.y+wTR.y)/2); ctx.stroke();
+
+    // Konturer runt huset för tydlighet
+    [wall1, wall2, roofA, roofB].forEach(p=>poly(p, null, '#333', Math.max(1.2,S.thickness)));
+
+    // --- kontrollpunkter (drag-handtag) ---
+    drawHandles({B,B2,B3,B4,T1,Pfront, vp1,vp2});
+  }
+
+  function drawHandles({B,B2,B4,T1,Pfront,vp1,vp2}){
+    // Bas-hörn
+    dot(B, S.accent, 7); label(B,'Bas');
+    // Bredd (mot VP1)
+    dot(B2, '#00a870', 6); label(B2,'Bredd');
+    // Djup (mot VP2)
+    dot(B4, '#00a870', 6); label(B4,'Djup');
+    // Höjd
+    dot(T1, '#ffb703', 6); label(T1,'Höjd');
+    // Tak
+    dot(Pfront, '#c1121f', 6); label(Pfront,'Tak');
+
+    // VP1/VP2
+    dot(vp1, '#5e60ce', 6); label(vp1,'VP1');
+    dot(vp2, '#5e60ce', 6); label(vp2,'VP2');
+  }
+
+  function draw(){
+    ctx.fillStyle=S.bg; ctx.fillRect(0,0,W(),H());
+    drawHouse();
+
+    // Info
+    ctx.fillStyle = S.fg === '#0c0c0c' ? '#444' : '#ddd';
+    ctx.font='12px system-ui, sans-serif';
+    ctx.fillText(`Densitet: ${S.density} • Linjebredd: ${S.thickness}`, 12, 20);
+  }
+
+  // ===== Interaktion =====
+  function hit(x,y){
+    const {B,B2,B4,T1,Pfront, vp1,vp2} = houseCorners();
+    const hy = S.horizon*H();
+
+    function near(p,r=12){ return (x-p.x)**2 + (y-p.y)**2 < r*r; }
+
+    if(Math.abs(y-hy) < 8) return {type:'horizon'};
+    if(near(vp1)) return {type:'vp1'};
+    if(near(vp2)) return {type:'vp2'};
+    if(near(Pfront)) return {type:'roof'};
+    if(near(T1)) return {type:'height'};
+    if(near(B2)) return {type:'width'};
+    if(near(B4)) return {type:'depth'};
+    if(near(B))  return {type:'base'};
+    return null;
+  }
+
+  canvas.addEventListener('pointerdown', e=>{
+    const r = canvas.getBoundingClientRect();
+    const x = e.clientX - r.left, y = e.clientY - r.top;
+    const h = hit(x,y);
+    if(h) S.dragging = h.type;
+  });
+  canvas.addEventListener('pointermove', e=>{
+    if(!S.dragging) return;
+    const r = canvas.getBoundingClientRect();
+    const x = e.clientX - r.left, y = e.clientY - r.top;
+
+    const fine = e.shiftKey ? 0.5 : 1.0; // pixelsteg / finjustering
+    const {B,B2,B4,T1,Pfront,vp1,vp2} = houseCorners();
+
+    if(S.dragging==='horizon'){
+      S.horizon = Math.max(0.05, Math.min(0.95, y/H()));
+    } else if(S.dragging==='vp1'){
+      S.vp1x = Math.max(-1.0, Math.min(2.0, x/W())); // låt den gå utanför bild
+    } else if(S.dragging==='vp2'){
+      S.vp2x = Math.max(-1.0, Math.min(2.0, x/W()));
+    } else if(S.dragging==='base'){
+      S.base.x = Math.max(-0.5, Math.min(1.5, x/W()));
+      S.base.y = Math.max(0.05, Math.min(0.95, y/H()));
+    } else if(S.dragging==='width'){
+      // räkna om S.tWidth baserat på proj på strålen B->VP1
+      const vp1p = VP1();
+      const dFull = Math.hypot(vp1p.x-B.x, vp1p.y-B.y);
+      const dNow  = Math.hypot(x-B.x, y-B.y);
+      S.tWidth = Math.max(0.05, Math.min(0.6, dNow/dFull));
+    } else if(S.dragging==='depth'){
+      const vp2p = VP2();
+      const dFull = Math.hypot(vp2p.x-B.x, vp2p.y-B.y);
+      const dNow  = Math.hypot(x-B.x, y-B.y);
+      S.tDepth = Math.max(0.05, Math.min(0.6, dNow/dFull));
+    } else if(S.dragging==='height'){
+      S.h = Math.max(40, Math.min(H()*0.7, (B.y - y)));
+    } else if(S.dragging==='roof'){
+      S.hRoof = Math.max(10, Math.min(H()*0.4, (T1.y - y)));
+    }
+    draw();
+  });
+  ['pointerup','pointerleave','pointercancel'].forEach(ev=>canvas.addEventListener(ev, ()=>S.dragging=null));
+
+  // Tangentbord
+  addEventListener('keydown', e=>{
+    if(e.key==='+'){ S.density=Math.min(36, S.density+1); dens.value=S.density; densVal.textContent=S.density; draw(); }
+    if(e.key==='-'){ S.density=Math.max(6,  S.density-1); dens.value=S.density; densVal.textContent=S.density; draw(); }
+  });
+
+  // Init
+  resize(); theme();
+  </script>
+</body>
+</html>
